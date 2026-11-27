@@ -1,0 +1,25 @@
+@host = http://localhost:5080
+
+### Book an FX spot
+POST {{host}}/api/trades
+Content-Type: application/json
+
+{
+  "tradeReference": "TRD-LOCAL-1",
+  "productType": "FxSpot",
+  "direction": "Buy",
+  "counterpartyName": "Helios Capital Markets",
+  "underlying": "EUR/USD",
+  "notional": 1000000,
+  "currency": "EUR",
+  "price": 1.085,
+  "tradeDate": "2026-11-20",
+  "valueDate": "2026-11-24",
+  "maturityDate": null
+}
+
+### Reconciliation report
+GET {{host}}/api/reconciliation/report
+
+### Run matching for booked, pending, and break trades
+POST {{host}}/api/reconciliation/run
