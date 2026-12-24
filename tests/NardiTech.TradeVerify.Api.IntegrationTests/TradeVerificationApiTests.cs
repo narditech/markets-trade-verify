@@ -1,8 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using NardiTech.TradeVerify.Application.Abstractions;
+using NardiTech.TradeVerify.Application.Reconciliation;
+using NardiTech.TradeVerify.Domain;
+using NardiTech.TradeVerify.Infrastructure.Persistence;
 
 namespace NardiTech.TradeVerify.Api.IntegrationTests;
 
@@ -182,6 +186,60 @@ public sealed class TradeVerificationApiTests : IAsyncLifetime
         var report = await Client.GetFromJsonAsync<JsonElement>("/api/reconciliation/report");
         Assert.Equal(trades.GetArrayLength(), report.GetProperty("totalTrades").GetInt32());
         Assert.True(report.GetProperty("unmatched").GetInt32() >= 1);
+    }
+
+    [Fact]
+    public async Task Booking_the_same_reference_at_the_same_time_keeps_one_trade_and_answers_conflict()
+    {
+        for (var round = 0; round < 5; round++)
+        {
+            var body = BookingBody(NewReference("TRD"), price: 1.0850m, maturity: null);
+            var responses = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Client.PostAsJsonAsync("/api/trades", body)));
+
+            Assert.Single(responses, response => response.StatusCode == HttpStatusCode.Created);
+            Assert.All(
+                responses.Where(response => response.StatusCode != HttpStatusCode.Created),
+                response => Assert.Equal(HttpStatusCode.Conflict, response.StatusCode));
+        }
+    }
+
+    [Fact]
+    public async Task Matching_the_same_trade_at_the_same_time_opens_each_break_once()
+    {
+        for (var round = 0; round < 5; round++)
+        {
+            var reference = NewReference("TRD");
+            using var trade = await BookAsync(reference);
+            await ConfirmAsync(NewReference("CONF"), reference, price: 1.2000m);
+            var id = trade.RootElement.GetProperty("id").GetGuid();
+
+            var responses = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Client.PostAsync($"/api/trades/{id}/match", null)));
+
+            Assert.All(responses, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+            var breaks = await Client.GetFromJsonAsync<JsonElement>("/api/breaks?status=Open");
+            Assert.Single(breaks.EnumerateArray(), item => item.GetProperty("tradeReference").GetString() == reference);
+        }
+    }
+
+    [Fact]
+    public async Task A_match_that_started_before_the_settlement_cannot_undo_it()
+    {
+        var reference = NewReference("TRD");
+        using var trade = await BookAsync(reference);
+        await ConfirmAsync(NewReference("CONF"), reference, price: 1.0850m);
+        var id = trade.RootElement.GetProperty("id").GetGuid();
+
+        await using var scope = _factory!.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TradeVerifyDbContext>();
+        await db.Trades.SingleAsync(item => item.Id == id);
+
+        var settle = await Client.PostAsync($"/api/trades/{id}/settle", null);
+        Assert.Equal(HttpStatusCode.OK, settle.StatusCode);
+
+        var matching = scope.ServiceProvider.GetRequiredService<IMatchingService>();
+        await Assert.ThrowsAsync<DomainException>(() => matching.MatchTradeAsync(id, CancellationToken.None));
+
+        Assert.Equal("Settled", (await FindTradeAsync(reference)).GetProperty("status").GetString());
     }
 
     private async Task<JsonDocument> BookAsync(string reference, decimal price = 1.0850m)

@@ -173,6 +173,7 @@ namespace NardiTech.TradeVerify.Infrastructure.Persistence.Migrations
                         .HasColumnType("nvarchar(40)");
 
                     b.Property<DateTimeOffset>("UpdatedAt")
+                        .IsConcurrencyToken()
                         .HasColumnType("datetimeoffset");
 
                     b.HasKey("Id");

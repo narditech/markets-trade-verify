@@ -18,6 +18,8 @@ public interface IMatchingService
 
 public sealed class MatchingService : IMatchingService
 {
+    private const int MaxAttempts = 5;
+
     private readonly ITradeRepository _trades;
     private readonly IConfirmationRepository _confirmations;
     private readonly IReconciliationStore _store;
@@ -53,9 +55,17 @@ public sealed class MatchingService : IMatchingService
         var matched = 0;
         var breaks = 0;
         var unmatched = 0;
+        var closed = 0;
         foreach (var trade in trades)
         {
-            var result = await MatchTradeAsync(trade.Id, cancellationToken);
+            var (_, result) = await TryMatchAsync(trade.Id, cancellationToken);
+            if (result is null)
+            {
+                // Settled or cancelled since the list was read.
+                closed++;
+                continue;
+            }
+
             switch (result.Outcome)
             {
                 case nameof(MatchOutcome.Matched):
@@ -72,21 +82,42 @@ public sealed class MatchingService : IMatchingService
 
         _logger.LogInformation(
             "Match run considered {Considered} trades: {Matched} matched, {Breaks} breaks, {Unmatched} unmatched",
-            trades.Count,
+            trades.Count - closed,
             matched,
             breaks,
             unmatched);
 
-        return new MatchAllResultDto(trades.Count, matched, breaks, unmatched);
+        return new MatchAllResultDto(trades.Count - closed, matched, breaks, unmatched);
     }
 
     public async Task<MatchRunDto> MatchTradeAsync(Guid tradeId, CancellationToken cancellationToken)
+    {
+        var (status, result) = await TryMatchAsync(tradeId, cancellationToken);
+        return result ?? throw new DomainException($"Cannot match a trade in status {status}.");
+    }
+
+    private async Task<(TradeStatus Status, MatchRunDto? Result)> TryMatchAsync(Guid tradeId, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await MatchOnceAsync(tradeId, cancellationToken);
+            }
+            catch (ConcurrentUpdateException) when (attempt < MaxAttempts)
+            {
+                _logger.LogInformation("Trade {TradeId} changed while it was being matched; attempt {Attempt}", tradeId, attempt);
+            }
+        }
+    }
+
+    private async Task<(TradeStatus Status, MatchRunDto? Result)> MatchOnceAsync(Guid tradeId, CancellationToken cancellationToken)
     {
         var trade = await _trades.GetByIdAsync(tradeId, cancellationToken)
             ?? throw new NotFoundException($"Trade {tradeId} was not found.");
         if (trade.Status is TradeStatus.Cancelled or TradeStatus.Settled)
         {
-            throw new DomainException($"Cannot match a trade in status {trade.Status}.");
+            return (trade.Status, null);
         }
 
         var confirmation = await _confirmations.FindLatestByTradeReferenceAsync(trade.TradeReference, cancellationToken);
@@ -140,11 +171,11 @@ public sealed class MatchingService : IMatchingService
             evaluation.Outcome,
             evaluation.Mismatches.Count);
 
-        return new MatchRunDto(
+        return (trade.Status, new MatchRunDto(
             trade.Id,
             trade.TradeReference,
             trade.Status.ToString(),
             evaluation.Outcome.ToString(),
-            evaluation.Mismatches.Count);
+            evaluation.Mismatches.Count));
     }
 }
