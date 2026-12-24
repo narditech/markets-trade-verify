@@ -1,6 +1,8 @@
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using NardiTech.TradeVerify.Application.Abstractions;
 using NardiTech.TradeVerify.Application.Contracts;
+using NardiTech.TradeVerify.Application.Exceptions;
 using NardiTech.TradeVerify.Domain;
 
 namespace NardiTech.TradeVerify.Infrastructure.Persistence;
@@ -92,11 +94,31 @@ internal sealed class ReconciliationStore : IReconciliationStore
 
 internal sealed class UnitOfWork : IUnitOfWork
 {
+    private const int DuplicateKeyInIndex = 2601;
+    private const int DuplicateKeyInConstraint = 2627;
+
     private readonly TradeVerifyDbContext _db;
 
     public UnitOfWork(TradeVerifyDbContext db) => _db = db;
 
-    public Task SaveChangesAsync(CancellationToken cancellationToken) => _db.SaveChangesAsync(cancellationToken);
+    public async Task SaveChangesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Forget the stale rows so that a retry in this scope reads them again.
+            _db.ChangeTracker.Clear();
+            throw new ConcurrentUpdateException();
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is SqlException { Number: DuplicateKeyInIndex or DuplicateKeyInConstraint })
+        {
+            _db.ChangeTracker.Clear();
+            throw new ConflictException("A record with this reference already exists.");
+        }
+    }
 }
 
 internal sealed class ReconciliationReadStore : IReconciliationReadStore

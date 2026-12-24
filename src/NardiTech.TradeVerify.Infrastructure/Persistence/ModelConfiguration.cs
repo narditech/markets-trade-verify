@@ -14,7 +14,8 @@ internal sealed class TradeConfiguration : IEntityTypeConfiguration<Trade>
         builder.HasIndex(trade => trade.TradeReference).IsUnique();
         builder.Property(trade => trade.Status).HasConversion<string>().HasMaxLength(32).IsRequired();
         builder.Property(trade => trade.BookedAt).IsRequired();
-        builder.Property(trade => trade.UpdatedAt).IsRequired();
+        // Every status change sets UpdatedAt, so it doubles as the row version.
+        builder.Property(trade => trade.UpdatedAt).IsRequired().IsConcurrencyToken();
         EconomicsColumns.Configure(builder.OwnsOne(trade => trade.Economics));
         builder.Navigation(trade => trade.Economics).IsRequired();
     }
